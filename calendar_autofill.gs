@@ -1,92 +1,90 @@
-/**
- * 平日カレンダー空き枠 自動埋めスクリプト（Google Apps Script）
- *
- * 使い方:
- * 1. https://script.google.com を会社アカウントで開き「新しいプロジェクト」
- * 2. このファイルの中身を全部貼り付けて保存
- * 3. 関数「setupTrigger」を選んで ▶実行（初回は権限の許可が出るので許可）
- *    → 以後、毎朝 8時台に自動で fillToday が動きます
- * 4. お試しは関数「fillToday」を選んで ▶実行
- */
+// 平日カレンダー空き枠 自動埋め
+// 1回目: setupTrigger を実行（毎朝8時台に自動実行される）
+// お試し: fillToday を実行
 
-const CALENDAR_ID = 'primary';
-const HOLIDAY_CAL = 'ja.japanese#holiday@group.v.calendar.google.com';
-const DAY_START = 9;   // 9:00
-const DAY_END = 18;    // 18:00
-const SKIP_WORDS = ['祝日', '休暇', '有給', '休み', '年末年始'];
-
-const AM_TITLES = ['事務作業＆顧客対応', '事務作業', '顧客対応', '打合せ'];
-const PM_TITLES = ['テレアポ', '顧客対応', '事務作業＆顧客対応', '事務作業', '打合せ'];
+var DAY_START = 9;
+var DAY_END = 18;
+var SKIP_WORDS = ['祝日', '休暇', '有給', '休み', '年末年始'];
+var AM_TITLES = ['事務作業＆顧客対応', '事務作業', '顧客対応', '打合せ'];
+var PM_TITLES = ['テレアポ', '顧客対応', '事務作業＆顧客対応', '事務作業', '打合せ'];
+var HOUR = 60 * 60 * 1000;
 
 function setupTrigger() {
-  ScriptApp.getProjectTriggers()
-    .filter(t => t.getHandlerFunction() === 'fillToday')
-    .forEach(t => ScriptApp.deleteTrigger(t));
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() == 'fillToday') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
   ScriptApp.newTrigger('fillToday').timeBased().everyDays(1).atHour(8).inTimezone('Asia/Tokyo').create();
 }
 
 function fillToday() {
-  const now = new Date();
-  const dow = now.getDay();
-  if (dow === 0 || dow === 6) return; // 土日
+  var now = new Date();
+  var dow = now.getDay();
+  if (dow == 0 || dow == 6) return;
 
-  const start = new Date(now); start.setHours(DAY_START, 0, 0, 0);
-  const end = new Date(now); end.setHours(DAY_END, 0, 0, 0);
+  var holCal = CalendarApp.getCalendarById('ja.japanese#holiday@group.v.calendar.google.com');
+  if (holCal && holCal.getEventsForDay(now).length > 0) return;
 
-  // 祝日
-  const hol = CalendarApp.getCalendarById(HOLIDAY_CAL);
-  if (hol && hol.getEventsForDay(now).length > 0) return;
+  var start = new Date(now.getTime()); start.setHours(DAY_START, 0, 0, 0);
+  var end = new Date(now.getTime()); end.setHours(DAY_END, 0, 0, 0);
+  var cal = CalendarApp.getDefaultCalendar();
+  var all = cal.getEvents(start, end);
 
-  const cal = CALENDAR_ID === 'primary' ? CalendarApp.getDefaultCalendar() : CalendarApp.getCalendarById(CALENDAR_ID);
-  const events = cal.getEvents(start, end).filter(e => {
-    const st = e.getMyStatus();
-    return st !== CalendarApp.GuestStatus.NO;
-  });
-  if (events.some(e => SKIP_WORDS.some(w => e.getTitle().includes(w)))) return;
+  var busy = [];
+  for (var i = 0; i < all.length; i++) {
+    var ev = all[i];
+    var title = ev.getTitle();
+    for (var w = 0; w < SKIP_WORDS.length; w++) {
+      if (title.indexOf(SKIP_WORDS[w]) >= 0) return;
+    }
+    if (ev.getMyStatus() == CalendarApp.GuestStatus.NO) continue;
+    var s = Math.max(ev.getStartTime().getTime(), start.getTime());
+    var e = Math.min(ev.getEndTime().getTime(), end.getTime());
+    if (e > s) busy.push([s, e]);
+  }
+  busy.sort(function (a, b) { return a[0] - b[0]; });
 
-  // 埋まっている時間の和集合
-  const busy = events
-    .map(e => [Math.max(e.getStartTime().getTime(), start.getTime()), Math.min(e.getEndTime().getTime(), end.getTime())])
-    .filter(([s, e]) => e > s)
-    .sort((a, b) => a[0] - b[0]);
-  const merged = [];
-  busy.forEach(([s, e]) => {
-    const last = merged[merged.length - 1];
-    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
-    else merged.push([s, e]);
-  });
-
-  // 空き時間
-  const gaps = [];
-  let cur = start.getTime();
-  merged.forEach(([s, e]) => { if (s > cur) gaps.push([cur, s]); cur = Math.max(cur, e); });
+  var gaps = [];
+  var cur = start.getTime();
+  for (var j = 0; j < busy.length; j++) {
+    if (busy[j][0] > cur) gaps.push([cur, busy[j][0]]);
+    if (busy[j][1] > cur) cur = busy[j][1];
+  }
   if (end.getTime() > cur) gaps.push([cur, end.getTime()]);
 
-  const HOUR = 60 * 60 * 1000;
-  let lastTitle = '';
-  let meetingUsed = false;
-  const pick = (t) => {
-    const noon = new Date(t); noon.setHours(13, 0, 0, 0);
-    let list = (t < noon.getTime() ? AM_TITLES : PM_TITLES)
-      .filter(x => x !== lastTitle && !(meetingUsed && x === '打合せ'));
-    const title = list[Math.floor(Math.random() * list.length)];
-    if (title === '打合せ') meetingUsed = true;
-    lastTitle = title;
-    return title;
-  };
+  var lastTitle = '';
+  var meetingUsed = false;
+  var noon = new Date(now.getTime()); noon.setHours(13, 0, 0, 0);
 
-  gaps.forEach(([gs, ge]) => {
-    let s = gs;
-    while (s < ge) {
-      const rest = ge - s;
-      let len;
-      if (rest <= 2 * HOUR) len = rest;            // 2時間以内（1時間未満の端数含む）はそのまま1件
-      else if (rest < 3 * HOUR) len = rest - HOUR; // 2〜3時間 → 前を長め、最後を1時間
+  for (var g = 0; g < gaps.length; g++) {
+    var t = gaps[g][0];
+    var gEnd = gaps[g][1];
+    while (t < gEnd) {
+      var rest = gEnd - t;
+      var len;
+      if (rest <= 2 * HOUR) len = rest;
+      else if (rest < 3 * HOUR) len = rest - HOUR;
       else len = 2 * HOUR;
-      const title = rest < HOUR ? (lastTitle.includes('事務') ? '事務作業＆顧客対応' : '事務作業') : pick(s);
-      if (rest < HOUR) lastTitle = title;
-      cal.createEvent(title, new Date(s), new Date(s + len));
-      s += len;
+
+      var name;
+      if (rest < HOUR) {
+        name = (lastTitle == '事務作業') ? '事務作業＆顧客対応' : '事務作業';
+      } else {
+        var base = (t < noon.getTime()) ? AM_TITLES : PM_TITLES;
+        var list = [];
+        for (var k = 0; k < base.length; k++) {
+          if (base[k] == lastTitle) continue;
+          if (meetingUsed && base[k] == '打合せ') continue;
+          list.push(base[k]);
+        }
+        name = list[Math.floor(Math.random() * list.length)];
+        if (name == '打合せ') meetingUsed = true;
+      }
+      lastTitle = name;
+      cal.createEvent(name, new Date(t), new Date(t + len));
+      t += len;
     }
-  });
+  }
 }
